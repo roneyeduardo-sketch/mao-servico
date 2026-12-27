@@ -2,6 +2,14 @@
 import os, json, time, uuid, hmac, glob, urllib.request
 from flask import Flask, request, jsonify, send_file, abort
 import mao
+MODO = os.environ.get('MAO_MODO', 'tracos')   # 'marcas' = só número e seta; 'tracos' = desenho antigo (vale para todos)
+# telefones que já recebem 'marcas' mesmo com MAO_MODO=tracos (teste antes de ligar para todos), separados por vírgula
+TELS_MARCAS = {''.join(c for c in t if c.isdigit()) for t in os.environ.get('MAO_MARCAS_TELS', '').split(',') if t.strip()}
+
+
+def modo_de(d):
+    tel = ''.join(c for c in str(d.get('telefone') or '') if c.isdigit())
+    return 'marcas' if (MODO == 'marcas' or (tel and tel in TELS_MARCAS)) else 'tracos'
 
 app = Flask(__name__)
 import logging, sys
@@ -45,7 +53,7 @@ def baixar(url):
 LINHA_ES = {'heart': 'línea del corazón (amor, afecto, vínculos)', 'head': 'línea de la cabeza (mente, decisiones)', 'life': 'línea de la vida (vitalidad, energía, cambios)'}
 
 
-def prompts_es(nome, achadas, lang, interesse):
+def prompts_es(nome, achadas, lang, interesse, modo='tracos'):
     pais = 'español de España (castellano peninsular, con tuteo y sin modismos latinoamericanos)' if lang.lower().startswith('es-es') else 'español de México (cálido y cercano, sin modismos de España)'
     tem = ', '.join(LINHA_ES[k] for k in achadas) or 'ninguna'
     falta = ', '.join(LINHA_ES[k] for k in LINHA_ES if k not in achadas) or 'ninguna'
@@ -65,16 +73,17 @@ def prompts_es(nome, achadas, lang, interesse):
         'Usa *negrita* de WhatsApp solo en los títulos. Párrafos cortos. No uses guion largo ni guion como puntuación.')
     user = (f'Nombre de la clienta: {nome or "querida"}. '
             f'Interés o contexto que ella contó: {interesse or "no informado, enfócate en el amor y las relaciones"}. '
-            f'Líneas trazadas en la foto: {tem}. Líneas menos nítidas: {falta}. '
+            + (f'Líneas señaladas en la foto: {tem}. ' if modo == 'marcas' else f'Líneas trazadas en la foto: {tem}. Líneas menos nítidas: {falta}. ') +
+            
             'Escribe las tres partes de las líneas de todas formas, sin mencionar fallas de la foto.')
     return system, user
 
 
-def leitura(nome, achadas, lang, interesse=''):
+def leitura(nome, achadas, lang, interesse='', modo='tracos'):
     key = os.environ.get('OPENAI_API_KEY')
     lang = str(lang or 'pt-BR').strip()
     if lang.lower().startswith('es'):
-        system, user = prompts_es(nome, achadas, lang, interesse)
+        system, user = prompts_es(nome, achadas, lang, interesse, modo)
         return chamar_ia(key, system, user)
     tem = ', '.join(LINHA[k] for k in achadas) or 'nenhuma'
     falta = ', '.join(LINHA[k] for k in LINHA if k not in achadas) or 'nenhuma'
@@ -94,7 +103,7 @@ def leitura(nome, achadas, lang, interesse=''):
         'Use *negrito* do WhatsApp só nos títulos. Parágrafos curtos. Não use travessão nem hífen como pontuação.')
     user = (f'Nome da cliente: {nome or "querida"}. '
             f'Interesse ou contexto que ela contou: {interesse or "não informado, foque em amor e relacionamentos"}. '
-            f'Linhas traçadas na foto: {tem}. Linhas menos nítidas: {falta}. '
+            + (f'Linhas indicadas na foto: {tem}. ' if modo == 'marcas' else f'Linhas traçadas na foto: {tem}. Linhas menos nítidas: {falta}. ') +
             'Escreva as três partes das linhas mesmo assim, sem mencionar falhas da foto.')
     return chamar_ia(key, system, user)
 
@@ -143,20 +152,37 @@ def achar_foto(d, raw):
 def processar(d, foto, base):
     """Retorna (dict, status http)."""
     faxina()
+    modo = modo_de(d)
+    log.info('MODO %s', modo)
     try:
         p = baixar(foto)
     except Exception as e:
         log.info('ERRO download %s', e)
         return {'erro': 'download', 'detalhe': str(e)[:120]}, 422
     try:
-        pil, P, ln = mao.analyze(p)
-        log.info('LINHAS %s', sorted(ln.keys()))
-        if len(ln) < 2: return {'erro': 'poucas_linhas'}, 422
-        nome = uuid.uuid4().hex + '.jpg'
-        mao.render(pil, P, ln, f'{OUT}/{nome}')
+        if modo == 'marcas':
+            import marcas
+            try:   # modelo treinado com 132 fotos corrigidas pelo Roney (dez/26)
+                import modelo_linhas
+                pil, P, ln, info = modelo_linhas.analisar(p)
+            except ValueError:
+                raise   # recusa (sem_mao etc.): mesmo caminho de antes
+            except Exception:
+                log.exception('modelo_linhas falhou, usando marcas')
+                pil, P, ln, info = marcas.analyze(p)
+            log.info('MARCAS %s', {k: v for k, v in info.items() if not k.startswith('_')})
+            nome = uuid.uuid4().hex + '.jpg'
+            marcas.render(pil, P, ln, f'{OUT}/{nome}', d.get('lang', 'pt-BR'))
+        else:
+            pil, P, ln = mao.analyze(p)
+            log.info('LINHAS %s', sorted(ln.keys()))
+            if len(ln) < 2: return {'erro': 'poucas_linhas'}, 422
+            nome = uuid.uuid4().hex + '.jpg'
+            mao.render(pil, P, ln, f'{OUT}/{nome}')
     except ValueError as e:
-        log.info('ERRO valor %s', e)
-        return {'erro': str(e)}, 422
+        motivo = getattr(e, 'motivo', str(e))
+        log.info('ERRO valor %s %s', e, motivo)
+        return {'erro': str(e), 'motivo': motivo}, 422
     except Exception as e:
         log.exception('ERRO processamento')
         return {'erro': 'processamento', 'detalhe': str(e)[:120]}, 500
@@ -165,7 +191,7 @@ def processar(d, foto, base):
         except OSError: pass
     out = {'imagem': subir(f'{OUT}/{nome}', nome) or f'{base}/img/{nome}', 'linhas': sorted(ln.keys())}
     try:
-        r = leitura(d.get('nome'), sorted(ln.keys()), d.get('lang', 'pt-BR'), str(d.get('interesse') or '')[:200])
+        r = leitura(d.get('nome'), sorted(ln.keys()), d.get('lang', 'pt-BR'), str(d.get('interesse') or '')[:200], modo)
         partes = ('intro', 'coracao', 'cabeca', 'vida', 'sintese', 'convite')
         for k in partes: out[k] = str(r.get(k) or '').strip()
         out['leitura'] = '\n\n'.join(out[k] for k in partes if out[k]); out['resumo'] = str(r.get('resumo') or '')
